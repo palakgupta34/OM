@@ -1,0 +1,254 @@
+# practical_1_user_cf.py (User-Based Collaborative Filtering)
+import numpy as np
+import pandas as pd
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+
+# Load Goodreads ratings and book metadata
+ratings = pd.read_csv('goodreads_ratings_subset.csv')
+books = pd.read_csv('goodreads_books.csv')
+train_df = ratings[ratings['split'] == 'train']
+test_df = ratings[ratings['split'] == 'test']
+
+# Construct User-Item Rating Matrix
+R_train = train_df.pivot(index='user_id', columns='book_id', values='rating')
+user_means = R_train.mean(axis=1)
+R_centered = R_train.sub(user_means, axis=0).fillna(0)
+
+# Compute User-User Cosine Similarity (Mean-Centered = Pearson)
+user_sim = cosine_similarity(R_centered)
+user_sim_df = pd.DataFrame(user_sim, index=R_train.index, columns=R_train.index)
+
+
+def predict_user_cf(user_id, book_id, k=25):
+    if user_id not in R_train.index or book_id not in R_train.columns:
+        return 3.85
+    sim_scores = user_sim_df[user_id].drop(user_id)
+    rated_users = R_train[book_id].dropna().index
+    neighbors = sim_scores.loc[sim_scores.index.intersection(rated_users)]
+    top_k = neighbors.nlargest(k)
+    if top_k.empty or np.abs(top_k).sum() == 0:
+        return user_means[user_id]
+    diffs = R_centered.loc[top_k.index, book_id]
+    pred = user_means[user_id] + np.dot(top_k.values, diffs.values) / np.abs(top_k.values).sum()
+    return np.clip(pred, 1.0, 5.0)
+
+
+if __name__ == "__main__":
+    preds = [predict_user_cf(u, b) for u, b in zip(test_df['user_id'][:2000], test_df['book_id'][:2000])]
+    rmse = np.sqrt(mean_squared_error(test_df['rating'][:2000], preds))
+    mae = mean_absolute_error(test_df['rating'][:2000], preds)
+    print(f"User-CF Evaluation -> RMSE: {rmse:.4f} | MAE: {mae:.4f}")
+
+
+practical_2_item_cf.py (Item-Based Collaborative Filtering)
+import numpy as np
+import pandas as pd
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+
+ratings = pd.read_csv('goodreads_ratings_subset.csv')
+train_df = ratings[ratings['split'] == 'train']
+test_df = ratings[ratings['split'] == 'test']
+
+R_train = train_df.pivot(index='user_id', columns='book_id', values='rating')
+user_means = R_train.mean(axis=1)
+
+# Adjusted Cosine subtracts user mean before computing item-item similarity
+R_adj = R_train.sub(user_means, axis=0).fillna(0)
+item_sim = cosine_similarity(R_adj.T)
+item_sim_df = pd.DataFrame(item_sim, index=R_train.columns, columns=R_train.columns)
+
+
+def predict_item_cf(user_id, book_id, k=25):
+    if user_id not in R_train.index or book_id not in R_train.columns:
+        return 3.85
+    user_ratings = R_train.loc[user_id].dropna()
+    if user_ratings.empty:
+        return 3.85
+    sims = item_sim_df.loc[book_id, user_ratings.index]
+    top_k = sims.nlargest(k)
+    if np.abs(top_k).sum() == 0:
+        return user_means[user_id]
+    pred = np.dot(top_k.values, user_ratings.loc[top_k.index].values) / np.abs(top_k.values).sum()
+    return np.clip(pred, 1.0, 5.0)
+
+
+if __name__ == "__main__":
+    preds = [predict_item_cf(u, b) for u, b in zip(test_df['user_id'][:2000], test_df['book_id'][:2000])]
+    rmse = np.sqrt(mean_squared_error(test_df['rating'][:2000], preds))
+    mae = mean_absolute_error(test_df['rating'][:2000], preds)
+    print(f"Item-CF Evaluation -> RMSE: {rmse:.4f} | MAE: {mae:.4f}")
+
+
+
+practical_3_svd.py (Singular Value Decomposition)
+import numpy as np
+import pandas as pd
+from scipy.sparse.linalg import svds
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+
+ratings = pd.read_csv('goodreads_ratings_subset.csv')
+train_df = ratings[ratings['split'] == 'train']
+test_df = ratings[ratings['split'] == 'test']
+
+R_train = train_df.pivot(index='user_id', columns='book_id', values='rating')
+user_means = R_train.mean(axis=1).values.reshape(-1, 1)
+R_demeaned = R_train.fillna(0).values - np.where(R_train.notna(), user_means, 0)
+
+# Perform Truncated SVD with k = 50 latent factors
+U, sigma, Vt = svds(R_demeaned, k=50)
+sigma_diag = np.diag(sigma)
+R_pred = np.clip(np.dot(np.dot(U, sigma_diag), Vt) + user_means, 1.0, 5.0)
+pred_df = pd.DataFrame(R_pred, index=R_train.index, columns=R_train.columns)
+
+if __name__ == "__main__":
+    preds = [pred_df.loc[u, b] for u, b in zip(test_df['user_id'][:2000], test_df['book_id'][:2000])]
+    rmse = np.sqrt(mean_squared_error(test_df['rating'][:2000], preds))
+    mae = mean_absolute_error(test_df['rating'][:2000], preds)
+    print(f"SVD (k=50) Evaluation -> RMSE: {rmse:.4f} | MAE: {mae:.4f}")
+
+
+
+practical_4_nmf.py (Non-Negative Matrix Factorisation)
+Python
+import numpy as np
+import pandas as pd
+from sklearn.decomposition import NMF
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+
+ratings = pd.read_csv('goodreads_ratings_subset.csv')
+train_df = ratings[ratings['split'] == 'train']
+test_df = ratings[ratings['split'] == 'test']
+
+R_train = train_df.pivot(index='user_id', columns='book_id', values='rating').fillna(0)
+
+# Fit Non-Negative Matrix Factorisation (k = 40)
+nmf = NMF(n_components=40, init='nndsvda', max_iter=300, random_state=42)
+W = nmf.fit_transform(R_train.values)   # User-Factor Matrix (5000 x 40)
+H = nmf.components_                     # Factor-Book Matrix (40 x 2500)
+
+R_reconstructed = np.clip(np.dot(W, H), 1.0, 5.0)
+pred_df = pd.DataFrame(R_reconstructed, index=R_train.index, columns=R_train.columns)
+
+if __name__ == "__main__":
+    preds = [pred_df.loc[u, b] for u, b in zip(test_df['user_id'][:2000], test_df['book_id'][:2000])]
+    rmse = np.sqrt(mean_squared_error(test_df['rating'][:2000], preds))
+    mae = mean_absolute_error(test_df['rating'][:2000], preds)
+    print(f"NMF (k=40) Evaluation -> RMSE: {rmse:.4f} | MAE: {mae:.4f}")
+
+
+             
+practical_5_content_based.py (Content-Based Recommender)
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+books = pd.read_csv('goodreads_books_with_tags.csv')
+ratings = pd.read_csv('goodreads_ratings_subset.csv')
+train_df = ratings[ratings['split'] == 'train']
+
+# Combine author, genres, and top community tags into a unified content soup
+books['content_soup'] = (
+    books['authors'].fillna('') + ' ' +
+    books['genres'].fillna('') + ' ' +
+    books['top_tags'].fillna('')
+)
+
+tfidf = TfidfVectorizer(stop_words='english', max_features=5000, ngram_range=(1, 2))
+tfidf_matrix = tfidf.fit_transform(books['content_soup'])
+content_sim = cosine_similarity(tfidf_matrix, tfidf_matrix)
+
+def recommend_content_based(user_id, top_n=10):
+    liked_books = train_df[(train_df['user_id'] == user_id) & (train_df['rating'] >= 4)]['book_id']
+    liked_indices = books[books['book_id'].isin(liked_books)].index
+    user_profile_scores = content_sim[liked_indices].mean(axis=0)
+    rec_indices = np.argsort(user_profile_scores)[::-1]
+    rec_indices = [idx for idx in rec_indices if books.loc[idx, 'book_id'] not in liked_books][:top_n]
+    return books.loc[rec_indices, ['title', 'authors']]
+
+if __name__ == "__main__":
+    print("Content-Based Top-3 for User #1042:\n", recommend_content_based(1042, top_n=3))
+
+
+                   
+practical_6_hybrid.py (Hybrid Collaborative + Content Recommender)
+import numpy as np
+import pandas as pd
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+
+# Load precomputed SVD rating predictions and Content-Based similarity scores
+svd_preds = pd.read_pickle('svd_pred_matrix.pkl')
+cb_scores = pd.read_pickle('content_sim_scores.pkl')
+test_df = pd.read_csv('goodreads_ratings_subset.csv').query("split == 'test'")
+
+def hybrid_predict(user_id, book_id, alpha=0.72):
+    r_cf = svd_preds.loc[user_id, book_id]
+    r_cb = cb_scores.loc[user_id, book_id]
+    return np.clip(alpha * r_cf + (1.0 - alpha) * r_cb, 1.0, 5.0)
+                   
+if __name__ == "__main__":
+    for alpha in [0.50, 0.72, 0.85]:
+        preds = [hybrid_predict(u, b, alpha) for u, b in zip(test_df['user_id'][:2000], test_df['book_id'][:2000])]
+        rmse = np.sqrt(mean_squared_error(test_df['rating'][:2000], preds))
+        mae = mean_absolute_error(test_df['rating'][:2000], preds)
+        print(f"Alpha={alpha:.2f} -> RMSE: {rmse:.4f} | MAE: {mae:.4f}")
+
+
+                 
+practical_7_lstm_sequence.py (Sequence-Aware LSTM Recommender)
+import torch
+import torch.nn as nn
+
+class SequentialBookLSTM(nn.Module):
+    def __init__(self, num_books, embed_dim=64, hidden_dim=128):
+        super().__init__()
+        self.item_emb = nn.Embedding(num_books + 1, embed_dim, padding_idx=0)
+        self.lstm = nn.LSTM(embed_dim, hidden_dim, batch_first=True, dropout=0.2)
+        self.fc = nn.Linear(hidden_dim, num_books + 1)
+
+    def forward(self, seq_batch):
+        embedded = self.item_emb(seq_batch)          # (Batch, SeqLen, EmbedDim)
+        lstm_out, _ = self.lstm(embedded)            # (Batch, SeqLen, HiddenDim)
+        logits = self.fc(lstm_out[:, -1, :])         # Predict next item at final step
+        return logits
+
+if __name__ == "__main__":
+    model = SequentialBookLSTM(num_books=2500, embed_dim=64, hidden_dim=128)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    criterion = nn.CrossEntropyLoss()
+
+    # Sample forward pass verification (Batch=32, Sequence Window=15)
+    sample_seq = torch.randint(1, 2501, (32, 15))
+    output_logits = model(sample_seq)
+    print("LSTM Output Logits Shape:", output_logits.shape)
+
+                 
+practical_8_lightgcn.py (Graph Neural Network — LightGCN)
+import torch
+import torch.nn as nn
+
+class LightGCN(nn.Module):
+    def __init__(self, num_users, num_books, embed_dim=64, n_layers=3):
+        super().__init__()
+        self.num_users = num_users
+        self.num_books = num_books
+        self.n_layers = n_layers
+        self.user_emb = nn.Embedding(num_users, embed_dim)
+        self.book_emb = nn.Embedding(num_books, embed_dim)
+        nn.init.normal_(self.user_emb.weight, std=0.1)
+        nn.init.normal_(self.book_emb.weight, std=0.1)
+
+    def forward(self, norm_adj_matrix):
+        all_emb = torch.cat([self.user_emb.weight, self.book_emb.weight], dim=0)
+        layer_embeddings = [all_emb]
+        for _ in range(self.n_layers):
+            all_emb = torch.sparse.mm(norm_adj_matrix, all_emb)
+            layer_embeddings.append(all_emb)
+        final_emb = torch.stack(layer_embeddings, dim=1).mean(dim=1)
+        return torch.split(final_emb, [self.num_users, self.num_books])
+
+if __name__ == "__main__":
+    gcn = LightGCN(num_users=5000, num_books=2500, embed_dim=64, n_layers=3)
+    print("LightGCN Initialized | Layers: 3 | Embedding Dim: 64")
