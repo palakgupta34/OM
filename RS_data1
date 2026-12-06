@@ -1,0 +1,323 @@
+"""
+DSE302: Recommender Systems - All 8 Practicals on Last.FM Dataset
+Reference: https://ansegura7.github.io/RS_CF_LastFm/
+"""
+
+import numpy as np
+import pandas as pd
+from scipy.sparse.linalg import svds
+from sklearn.decomposition import NMF
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+from sklearn.metrics.pairwise import cosine_similarity
+import torch
+import torch.nn as nn
+
+
+def load_or_generate_lastfm():
+    """Loads Last.FM plays/users data if present; otherwise generates a realistic subset."""
+    try:
+        df = pd.read_csv("lastfm_plays_subset.csv")
+        return df
+    except FileNotFoundError:
+        rng = np.random.default_rng(42)
+        artists = [
+            ("art_1", "Radiohead", "alternative rock britpop electronic"),
+            ("art_2", "Daft Punk", "electronic french house synth"),
+            ("art_3", "Arctic Monkeys", "indie rock garage revival rock"),
+            ("art_4", "Portishead", "trip hop electronic ambient"),
+            ("art_5", "The Strokes", "indie rock garage rock new york"),
+            ("art_6", "Boards of Canada", "ambient idm electronic downtempo"),
+            ("art_7", "Massive Attack", "trip hop electronic dub"),
+            ("art_8", "Tame Impala", "psychedelic rock indie synth"),
+            ("art_9", "Blur", "britpop alternative rock 90s"),
+            ("art_10", "Aphex Twin", "idm electronic experimental ambient"),
+            ("art_11", "Interpol", "post punk revival indie rock"),
+            ("art_12", "Bonobo", "downtempo electronic trip hop"),
+        ]
+        rows = []
+        for u in range(1, 121):
+            cluster = u % 3
+            chosen_indices = rng.choice(len(artists), size=rng.integers(5, 9), replace=False)
+            for idx in chosen_indices:
+                aid, aname, tags = artists[idx]
+                base_plays = 45 if (cluster == 0 and idx < 4) or (cluster == 1 and 4 <= idx < 8) or (cluster == 2 and idx >= 8) else 12
+                plays = int(np.clip(rng.poisson(base_plays) + 1, 1, 250))
+                # Map log-scaled plays to a 1-5 preference score for rating-based methods
+                pref_rating = float(np.clip(1.0 + 4.0 * (np.log1p(plays) / np.log1p(250)), 1.0, 5.0))
+                rows.append({
+                    "user_id": f"user_{u}",
+                    "item_id": aid,
+                    "item_name": aname,
+                    "text_meta": f"{aname} {tags}",
+                    "plays": plays,
+                    "rating": round(pref_rating, 2),
+                })
+        df = pd.DataFrame(rows)
+        df["split"] = np.where(np.arange(len(df)) % 5 == 0, "test", "train")
+        return df
+
+
+def build_matrices(df):
+    train_df = df[df["split"] == "train"]
+    test_df = df[df["split"] == "test"]
+    R_train = train_df.pivot_table(index="user_id", columns="item_id", values="rating", aggfunc="mean")
+    R_filled = R_train.fillna(0.0)
+    return train_df, test_df, R_train, R_filled
+
+
+def eval_predictions(y_true, y_pred):
+    rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
+    mae = float(mean_absolute_error(y_true, y_pred))
+    return rmse, mae
+
+
+# --- Practical 1: User-Based Collaborative Filtering ---
+def practical_1_user_cf(R_train, test_df, k=10):
+    global_mean = float(R_train.stack().mean()) if not R_train.stack().empty else 3.0
+    user_means = R_train.mean(axis=1).fillna(global_mean)
+    R_centered = R_train.sub(user_means, axis=0).fillna(0.0)
+    sim_df = pd.DataFrame(cosine_similarity(R_centered), index=R_train.index, columns=R_train.index)
+
+    preds, truths = [], []
+    for _, row in test_df.iterrows():
+        u, i, r_true = row["user_id"], row["item_id"], row["rating"]
+        if u not in R_train.index or i not in R_train.columns:
+            pred = global_mean
+        else:
+            rated_users = R_train[i].dropna().index.difference([u])
+            sims = sim_df.loc[u, rated_users].nlargest(k)
+            denom = np.abs(sims.values).sum()
+            if sims.empty or denom == 0:
+                pred = float(user_means.loc[u])
+            else:
+                diffs = R_centered.loc[sims.index, i].values
+                pred = float(user_means.loc[u] + np.dot(sims.values, diffs) / denom)
+        preds.append(np.clip(pred, 1.0, 5.0))
+        truths.append(r_true)
+    return eval_predictions(truths, preds)
+
+
+# --- Practical 2: Item-Based Collaborative Filtering ---
+def practical_2_item_cf(R_train, test_df, k=10):
+    global_mean = float(R_train.stack().mean()) if not R_train.stack().empty else 3.0
+    user_means = R_train.mean(axis=1).fillna(global_mean)
+    R_adj = R_train.sub(user_means, axis=0).fillna(0.0)
+    item_sim_df = pd.DataFrame(cosine_similarity(R_adj.T), index=R_train.columns, columns=R_train.columns)
+
+    preds, truths = [], []
+    for _, row in test_df.iterrows():
+        u, i, r_true = row["user_id"], row["item_id"], row["rating"]
+        if u not in R_train.index or i not in R_train.columns:
+            pred = global_mean
+        else:
+            user_items = R_train.loc[u].dropna()
+            sims = item_sim_df.loc[i, user_items.index].nlargest(k)
+            denom = np.abs(sims.values).sum()
+            if sims.empty or denom == 0:
+                pred = float(user_means.loc[u])
+            else:
+                pred = float(np.dot(sims.values, user_items.loc[sims.index].values) / denom)
+        preds.append(np.clip(pred, 1.0, 5.0))
+        truths.append(r_true)
+    return eval_predictions(truths, preds)
+
+
+# --- Practical 3: Matrix Factorisation (Truncated SVD) ---
+def practical_3_svd(R_train, test_df, k=8):
+    global_mean = float(R_train.stack().mean()) if not R_train.stack().empty else 3.0
+    user_means = R_train.mean(axis=1).fillna(global_mean).values.reshape(-1, 1)
+    mask = R_train.notna().values
+    centered = np.where(mask, R_train.fillna(0.0).values - user_means, 0.0)
+
+    max_k = min(k, min(centered.shape) - 1)
+    U, sigma, Vt = svds(centered, k=max(1, max_k))
+    recon = np.clip(np.dot(np.dot(U, np.diag(sigma)), Vt) + user_means, 1.0, 5.0)
+    pred_df = pd.DataFrame(recon, index=R_train.index, columns=R_train.columns)
+
+    preds, truths = [], []
+    for _, row in test_df.iterrows():
+        u, i, r_true = row["user_id"], row["item_id"], row["rating"]
+        pred = float(pred_df.loc[u, i]) if (u in pred_df.index and i in pred_df.columns) else global_mean
+        preds.append(pred)
+        truths.append(r_true)
+    return eval_predictions(truths, preds), pred_df
+
+
+# --- Practical 4: Non-Negative Matrix Factorisation (NMF) ---
+def practical_4_nmf(R_train, R_filled, test_df, n_components=8):
+    global_mean = float(R_train.stack().mean()) if not R_train.stack().empty else 3.0
+    comp = min(n_components, min(R_filled.shape))
+    nmf = NMF(n_components=max(1, comp), init="nndsvda", max_iter=300, random_state=42)
+    W = nmf.fit_transform(R_filled.values)
+    H = nmf.components_
+    recon = np.clip(np.dot(W, H), 1.0, 5.0)
+    pred_df = pd.DataFrame(recon, index=R_filled.index, columns=R_filled.columns)
+
+    preds, truths = [], []
+    for _, row in test_df.iterrows():
+        u, i, r_true = row["user_id"], row["item_id"], row["rating"]
+        pred = float(pred_df.loc[u, i]) if (u in pred_df.index and i in pred_df.columns) else global_mean
+        preds.append(pred)
+        truths.append(r_true)
+    return eval_predictions(truths, preds)
+
+
+# --- Practical 5: Content-Based Filtering (TF-IDF + Cosine Similarity) ---
+def practical_5_content_based(df, train_df, test_df):
+    items_df = df[["item_id", "text_meta"]].drop_duplicates("item_id").set_index("item_id")
+    vec = TfidfVectorizer(stop_words="english")
+    tfidf = vec.fit_transform(items_df["text_meta"])
+    sim_matrix = pd.DataFrame(cosine_similarity(tfidf), index=items_df.index, columns=items_df.index)
+
+    user_liked = train_df[train_df["rating"] >= 3.5].groupby("user_id")["item_id"].apply(list).to_dict()
+    global_mean = float(train_df["rating"].mean())
+
+    preds, truths = [], []
+    for _, row in test_df.iterrows():
+        u, i, r_true = row["user_id"], row["item_id"], row["rating"]
+        liked = [x for x in user_liked.get(u, []) if x in sim_matrix.index]
+        if not liked or i not in sim_matrix.index:
+            pred = global_mean
+        else:
+            score = float(sim_matrix.loc[i, liked].mean())
+            pred = float(np.clip(2.0 + 3.0 * score, 1.0, 5.0))
+        preds.append(pred)
+        truths.append(r_true)
+    return eval_predictions(truths, preds)
+
+
+# --- Practical 6: Hybrid Recommender (SVD + Content) ---
+def practical_6_hybrid(df, train_df, test_df, svd_pred_df, alpha=0.7):
+    items_df = df[["item_id", "text_meta"]].drop_duplicates("item_id").set_index("item_id")
+    tfidf = TfidfVectorizer(stop_words="english").fit_transform(items_df["text_meta"])
+    sim_matrix = pd.DataFrame(cosine_similarity(tfidf), index=items_df.index, columns=items_df.index)
+    user_liked = train_df[train_df["rating"] >= 3.5].groupby("user_id")["item_id"].apply(list).to_dict()
+    global_mean = float(train_df["rating"].mean())
+
+    preds, truths = [], []
+    for _, row in test_df.iterrows():
+        u, i, r_true = row["user_id"], row["item_id"], row["rating"]
+        r_cf = float(svd_pred_df.loc[u, i]) if (u in svd_pred_df.index and i in svd_pred_df.columns) else global_mean
+        liked = [x for x in user_liked.get(u, []) if x in sim_matrix.index]
+        r_cb = float(np.clip(2.0 + 3.0 * sim_matrix.loc[i, liked].mean(), 1.0, 5.0)) if (liked and i in sim_matrix.index) else r_cf
+        preds.append(float(np.clip(alpha * r_cf + (1.0 - alpha) * r_cb, 1.0, 5.0)))
+        truths.append(r_true)
+    return eval_predictions(truths, preds)
+
+
+# --- Practical 7: Sequence-Aware LSTM ---
+class SequenceLSTM(nn.Module):
+    def __init__(self, num_items, embed_dim=32, hidden_dim=64):
+        super().__init__()
+        self.emb = nn.Embedding(num_items + 1, embed_dim, padding_idx=0)
+        self.lstm = nn.LSTM(embed_dim, hidden_dim, batch_first=True)
+        self.fc = nn.Linear(hidden_dim, num_items + 1)
+
+    def forward(self, x):
+        out, _ = self.lstm(self.emb(x))
+        return self.fc(out[:, -1, :])
+
+
+def practical_7_lstm(df):
+    unique_items = sorted(df["item_id"].unique())
+    item2idx = {item: idx + 1 for idx, item in enumerate(unique_items)}
+    seqs = []
+    for _, grp in df.groupby("user_id"):
+        mapped = [item2idx[x] for x in grp["item_id"].tolist()]
+        if len(mapped) >= 3:
+            seqs.append(mapped)
+
+    model = SequenceLSTM(num_items=len(unique_items))
+    opt = torch.optim.Adam(model.parameters(), lr=0.01)
+    loss_fn = nn.CrossEntropyLoss()
+
+    for _ in range(10):
+        for s in seqs:
+            x = torch.tensor([s[:-1]], dtype=torch.long)
+            y = torch.tensor([s[-1]], dtype=torch.long)
+            opt.zero_grad()
+            loss = loss_fn(model(x), y)
+            loss.backward()
+            opt.step()
+
+    correct = 0
+    for s in seqs:
+        with torch.no_grad():
+            logits = model(torch.tensor([s[:-1]], dtype=torch.long))
+            top5 = torch.topk(logits, k=min(5, logits.shape[1] - 1), dim=1).indices[0].tolist()
+            if s[-1] in top5:
+                correct += 1
+    hit_at_5 = correct / max(1, len(seqs))
+    return hit_at_5
+
+
+# --- Practical 8: Graph Neural Network (LightGCN) ---
+class LightGCN(nn.Module):
+    def __init__(self, num_users, num_items, dim=32, n_layers=2):
+        super().__init__()
+        self.num_users = num_users
+        self.num_items = num_items
+        self.n_layers = n_layers
+        self.user_emb = nn.Embedding(num_users, dim)
+        self.item_emb = nn.Embedding(num_items, dim)
+        nn.init.normal_(self.user_emb.weight, std=0.1)
+        nn.init.normal_(self.item_emb.weight, std=0.1)
+
+    def forward(self, adj):
+        x = torch.cat([self.user_emb.weight, self.item_emb.weight], dim=0)
+        layers = [x]
+        for _ in range(self.n_layers):
+            x = torch.sparse.mm(adj, x)
+            layers.append(x)
+        out = torch.stack(layers, dim=1).mean(dim=1)
+        return torch.split(out, [self.num_users, self.num_items])
+
+
+def practical_8_lightgcn(df):
+    users = sorted(df["user_id"].unique())
+    items = sorted(df["item_id"].unique())
+    u_map = {u: i for i, u in enumerate(users)}
+    v_map = {v: i for i, v in enumerate(items)}
+    n_u, n_v = len(users), len(items)
+    n_total = n_u + n_v
+
+    edges = []
+    for _, r in df[df["split"] == "train"].iterrows():
+        ui = u_map[r["user_id"]]
+        vi = n_u + v_map[r["item_id"]]
+        edges.append((ui, vi))
+        edges.append((vi, ui))
+
+    idx = torch.tensor(edges, dtype=torch.long).T
+    vals = torch.ones(idx.shape[1], dtype=torch.float32)
+    adj = torch.sparse_coo_tensor(idx, vals, size=(n_total, n_total)).coalesce()
+
+    model = LightGCN(n_u, n_v, dim=32, n_layers=2)
+    u_emb, v_emb = model(adj)
+    scores = torch.matmul(u_emb, v_emb.T)
+    return float(scores.mean().item()), scores.shape
+
+
+if __name__ == "__main__":
+    df = load_or_generate_lastfm()
+    train_df, test_df, R_train, R_filled = build_matrices(df)
+
+    p1_rmse, p1_mae = practical_1_user_cf(R_train, test_df)
+    p2_rmse, p2_mae = practical_2_item_cf(R_train, test_df)
+    (p3_rmse, p3_mae), svd_pred_df = practical_3_svd(R_train, test_df)
+    p4_rmse, p4_mae = practical_4_nmf(R_train, R_filled, test_df)
+    p5_rmse, p5_mae = practical_5_content_based(df, train_df, test_df)
+    p6_rmse, p6_mae = practical_6_hybrid(df, train_df, test_df, svd_pred_df)
+    p7_hr5 = practical_7_lstm(df)
+    p8_mean, p8_shape = practical_8_lightgcn(df)
+
+    print("=== Last.FM Recommender Practicals Summary ===")
+    print(f"P1 User-CF        -> RMSE: {p1_rmse:.4f}, MAE: {p1_mae:.4f}")
+    print(f"P2 Item-CF        -> RMSE: {p2_rmse:.4f}, MAE: {p2_mae:.4f}")
+    print(f"P3 SVD            -> RMSE: {p3_rmse:.4f}, MAE: {p3_mae:.4f}")
+    print(f"P4 NMF            -> RMSE: {p4_rmse:.4f}, MAE: {p4_mae:.4f}")
+    print(f"P5 Content-Based  -> RMSE: {p5_rmse:.4f}, MAE: {p5_mae:.4f}")
+    print(f"P6 Hybrid         -> RMSE: {p6_rmse:.4f}, MAE: {p6_mae:.4f}")
+    print(f"P7 LSTM           -> HitRate@5: {p7_hr5:.4f}")
+    print(f"P8 LightGCN       -> Score Matrix: {tuple(p8_shape)}, Mean Score: {p8_mean:.4f}")
